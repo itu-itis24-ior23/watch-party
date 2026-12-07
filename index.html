@@ -267,7 +267,7 @@ const relayEndpoint = ['localhost', '127.0.0.1'].includes(location.hostname)
 // Two relays, used only when the networks can't link directly (relayed webcams are sent smaller, see capIfRelayed).
 // ExpressTURN free plan (expressturn.com dashboard): a fixed login, public in the page by necessity, so it works
 // with nothing else running; UDP/TCP 3478 only. Cloudflare's relays come from the worker in relay/ with short-lived
-// logins and add TLS for networks that only allow web traffic.
+// logins (via Hugging Face's free 10 GB/month) and add TLS on 443 for networks that only allow web traffic.
 const fixedServers = [
   {urls: 'stun:stun.cloudflare.com:3478'},
   {urls: ['turn:free.expressturn.com:3478', 'turn:free.expressturn.com:3478?transport=tcp'],
@@ -287,7 +287,7 @@ async function refreshRelay() {
     if (!Array.isArray(iceServers) || !iceServers.length || !Number.isFinite(ttl) || ttl <= 60) {
       throw new Error('Invalid relay configuration');
     }
-    const servers = [...iceServers, ...fixedServers.slice(1)];
+    const servers = [...fixedServers.slice(1), ...iceServers]; // browsers prefer the first-listed relay: keep ExpressTURN's 1 TB ahead
     rtcConfig.iceServers = servers;
     relayExpires = Date.now() + ttl * 1000;
     refreshIn = (ttl - 60) * 1000;
