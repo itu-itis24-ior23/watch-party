@@ -4,7 +4,7 @@
   "compatibility_date": "2026-06-01",
   "workers_dev": true,
   "vars": {
-    "SITE_ORIGIN": "https://anthony-pius-1729.github.io"
+    "SITE_ORIGIN": "https://itu-itis24-ior23.github.io"
   },
   "ratelimits": [{
     "name": "ISSUANCE_LIMIT",
