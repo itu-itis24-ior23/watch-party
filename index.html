@@ -265,9 +265,10 @@ const relayEndpoint = ['localhost', '127.0.0.1'].includes(location.hostname)
   ? 'http://localhost:8787/turn-credentials'
   : 'https://watch-party-relay.anthony-zeynep.workers.dev/turn-credentials';
 // Two relays, used only when the networks can't link directly (relayed webcams are sent smaller, see capIfRelayed).
-// ExpressTURN free plan (expressturn.com dashboard): a fixed login, public in the page by necessity, so it works
-// with nothing else running; UDP/TCP 3478 only. Cloudflare's relays come from the worker in relay/ with short-lived
-// logins (via Hugging Face's free 10 GB/month) and add TLS on 443 for networks that only allow web traffic.
+// Cloudflare's relays come from the worker in relay/ with short-lived logins (via Hugging Face's free 10 GB/month);
+// they are close by and clean (tested 2026-12-08: ~35 ms, ~1% lost voice) and add TLS on 443 for networks that only
+// allow web traffic. ExpressTURN's free plan (expressturn.com dashboard) is the fallback: a fixed login, public in the
+// page by necessity, so it works with nothing else running, but it is far and lossy (~140 ms, 10-20% lost packets).
 const fixedServers = [
   {urls: 'stun:stun.cloudflare.com:3478'},
   {urls: ['turn:free.expressturn.com:3478', 'turn:free.expressturn.com:3478?transport=tcp'],
@@ -287,7 +288,7 @@ async function refreshRelay() {
     if (!Array.isArray(iceServers) || !iceServers.length || !Number.isFinite(ttl) || ttl <= 60) {
       throw new Error('Invalid relay configuration');
     }
-    const servers = [...fixedServers.slice(1), ...iceServers]; // browsers prefer the first-listed relay: keep ExpressTURN's 1 TB ahead
+    const servers = [...iceServers, ...fixedServers.slice(1)]; // browsers prefer the first-listed relay: Cloudflare, then ExpressTURN
     rtcConfig.iceServers = servers;
     relayExpires = Date.now() + ttl * 1000;
     refreshIn = (ttl - 60) * 1000;
@@ -358,7 +359,7 @@ function becomeHost(p,fresh){
   status('wait','Waiting for your friend');
   sys(fresh?'Room open. Press Copy invite (top right) and send the link to your friend.':'You\'re the first one here. Your friend joins as soon as they open the same link.');
   p.on('connection',c=>bindConn(c));          // newest guest wins: lets a friend reload and rejoin
-  p.on('call',call=>{bindCall(call);call.answer(S.local);watchCall(call)});
+  p.on('call',call=>{bindCall(call);call.answer(S.local,callOpts);watchCall(call)});
 }
 function rejoinAsGuest(){
   const old=S.peer;S.peer=null;S.conn=null;S.call=null;
@@ -384,7 +385,7 @@ function dial(){
   if(S.peer.disconnected){try{S.peer.reconnect()}catch(e){}S.retry=setTimeout(dial,3000);return}
   const host=PREFIX+S.code;
   bindConn(S.peer.connect(host,{reliable:true}));
-  bindCall(S.peer.call(host,S.local));
+  bindCall(S.peer.call(host,S.local,callOpts));
   S.retry=setTimeout(()=>{if(!S.conn?.open){status('wait','Still connecting, retrying…');dial()}},30000);
 }
 function bindConn(c){
@@ -411,7 +412,25 @@ function iceFailed(){
 function watchRelay(pc){
   pc?.addEventListener('icecandidateerror',e=>{if(/^turns?:/.test(e.url)&&e.errorCode>=400&&e.errorCode<500)S.relayErr=e.errorCode});
 }
+// RED: each voice packet also carries the previous one, so a single lost packet no longer cuts out speech.
+// Chrome and Safari support it but list it after plain Opus; putting it first turns it on (no-op elsewhere).
+const preferRed=sdp=>{
+  const red=(sdp.match(/^a=rtpmap:(\d+) red\/48000\/2/m)||[])[1];if(!red)return sdp;
+  return sdp.replace(/^(m=audio \S+ \S+ )([\d ]+)(?=\r?\n)/m,(_,head,pts)=>head+[red,...pts.split(' ').filter(p=>p!==red)].join(' '));
+};
+const callOpts={sdpTransform:preferRed};
+async function setVideoCap(pc,bps,small){
+  for(const s of pc.getSenders()){
+    if(s.track?.kind!=='video')continue;
+    const p=s.getParameters();if(!p.encodings?.length)p.encodings=[{}];
+    const e=p.encodings[0];
+    if(bps)e.maxBitrate=bps;else delete e.maxBitrate;
+    if(small)Object.assign(e,{maxFramerate:15,scaleResolutionDownBy:2});
+    await s.setParameters(p).catch(err=>console.warn('cap',err));
+  }
+}
 // relayed traffic counts against the relay's data allowance, so send it a smaller webcam picture
+const RELAY_VIDEO=250000;
 async function capIfRelayed(call){
   const pc=call.peerConnection;
   if(!pc||call._capped||call._capping||!/connected|completed/.test(pc.connectionState+' '+pc.iceConnectionState))return;
@@ -422,16 +441,38 @@ async function capIfRelayed(call){
     if(!pair)st.forEach(r=>{if(r.type==='candidate-pair'&&(r.selected||r.nominated&&r.state==='succeeded'))pair=r});
     if(!pair)return;
     call._capped=true;
-    if(![pair.localCandidateId,pair.remoteCandidateId].some(id=>st.get(id)?.candidateType==='relay'))return;
-    for(const s of pc.getSenders()){
-      if(s.track?.kind!=='video')continue;
-      const p=s.getParameters();if(!p.encodings?.length)p.encodings=[{}];
-      Object.assign(p.encodings[0],{maxBitrate:250000,maxFramerate:15,scaleResolutionDownBy:2});
-      await s.setParameters(p).catch(e=>console.warn('cap',e));
-    }
+    const relayed=[pair.localCandidateId,pair.remoteCandidateId].some(id=>st.get(id)?.candidateType==='relay');
+    guardVoice(call,pc,relayed?RELAY_VIDEO:0);
+    if(!relayed)return;
+    await setVideoCap(pc,RELAY_VIDEO,true);
     if(!S.relayNoted){S.relayNoted=true;sys('Connected through the relay server, so webcams use lower quality to save its data allowance.')}
   }catch(e){console.warn('cap',e)}
   finally{call._capping=false}
+}
+// Voices matter more than faces: when our packets start getting lost (a slow relay or a busy network),
+// send the webcam smaller until the loss stops, then step back up. Each side guards what it sends.
+function guardVoice(call,pc,top){
+  let cap=top,clean=0,bytes=0,at=0;
+  const t=setInterval(async()=>{
+    if(S.call!==call||pc.connectionState==='closed'){clearInterval(t);return}
+    try{
+      const st=await pc.getStats();let loss=0,vb=0;
+      st.forEach(r=>{
+        if(r.type==='remote-inbound-rtp')loss=Math.max(loss,r.fractionLost||0);
+        if(r.type==='outbound-rtp'&&r.kind==='video')vb+=r.bytesSent||0;
+      });
+      const nowAt=performance.now(),rate=at?(vb-bytes)*8000/(nowAt-at):0;bytes=vb;at=nowAt;
+      if(loss>0.05){
+        clean=0;const next=Math.max(50000,Math.round(0.6*(cap||rate||800000)));
+        if(next!==cap){cap=next;await setVideoCap(pc,cap)}
+        if(!S.lossNoted){S.lossNoted=true;sys('The connection is struggling, so webcams are sent smaller to keep your voices clear.')}
+      }else if(loss<0.02&&cap&&cap!==top&&++clean>=4){
+        clean=0;cap=Math.round(cap*1.25);
+        if(top&&cap>=top)cap=top;else if(!top&&cap>=1500000)cap=0; // direct calls go back to no limit
+        await setVideoCap(pc,cap);
+      }
+    }catch(e){console.warn('guard',e)}
+  },2500);
 }
 function bindCall(call){
   if(S.call&&S.call!==call){const old=S.call;S.call=null;try{old.close()}catch(e){}}
